@@ -21,6 +21,7 @@ from orchestera.kubernetes.pod_spec_builder import (
     DO_NOT_DISRUPT_ANNOTATION,
     build_executor_pod_spec,
 )
+from orchestera.spark.quota_check import executor_request, warn_if_over_quota
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +194,18 @@ class OrchesteraSparkSession:
             builder = builder.config(key, value)
         if self.spark_jars_packages:
             builder = builder.config("spark.jars.packages", self.spark_jars_packages)
+
+        # Before getOrCreate: once Spark starts, a quota rejection only shows
+        # up as a repeated 403 in the executor allocator log.
+        warn_if_over_quota(
+            driver_namespace,
+            executor_request(
+                executor_instances=self.executor_instances,
+                executor_cores=self.executor_cores,
+                executor_memory=self.executor_memory,
+                spark_conf=spark_conf,
+            ),
+        )
 
         spark = builder.getOrCreate()
         self.spark = spark
