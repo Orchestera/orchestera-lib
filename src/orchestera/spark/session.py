@@ -6,10 +6,12 @@
 
 import json
 import logging
+import math
 import os
 import socket
 import tempfile
 from collections.abc import Mapping, Sequence
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +24,11 @@ from orchestera.kubernetes.pod_spec_builder import (
     DO_NOT_DISRUPT_ANNOTATION,
     build_executor_pod_spec,
 )
-from orchestera.spark.quota_check import executor_request, warn_if_over_quota
+from orchestera.spark.quota_check import (
+    executor_request,
+    parse_spark_memory_mib,
+    warn_if_over_quota,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +43,68 @@ REDACTION_REGEX = "(?i)secret|password|token|access[.]?key"
 EXECUTOR_DO_NOT_DISRUPT_CONF = (
     f"spark.kubernetes.executor.annotation.{DO_NOT_DISRUPT_ANNOTATION}"
 )
+
+
+# Default executor memory overhead: max(768 MiB, 25% of executor memory).
+# Spark's own default, max(384 MiB, 10%), is too small for PySpark executors.
+# The pod limit is heap + overhead, and the kernel stops (OOMKilled, exit 137)
+# a pod whose off-heap memory goes over it: JVM non-heap (metaspace, code
+# cache, thread stacks), Netty shuffle buffers, and one Python worker for each
+# executor core. 768 MiB is the smallest overhead that worked in production
+# tests with 1-2 cores. 25% keeps the share of the pod for off-heap memory
+# near the same for larger executors.
+DEFAULT_EXECUTOR_MEMORY_OVERHEAD_MIN_MIB = 768
+DEFAULT_EXECUTOR_MEMORY_OVERHEAD_FACTOR = Decimal("0.25")
+
+# If the caller sets one of these, Spark computes the overhead from the
+# factor, so the session does not set an explicit overhead.
+# `spark.kubernetes.memoryOverheadFactor` is the older name that Spark 3.5
+# still reads on Kubernetes.
+_MEMORY_OVERHEAD_FACTOR_CONFS = (
+    "spark.executor.memoryOverheadFactor",
+    "spark.kubernetes.memoryOverheadFactor",
+)
+
+
+def default_executor_memory_overhead(executor_memory: str) -> str:
+    """Return the default `spark.executor.memoryOverhead` for an executor heap.
+
+    The value is max(768 MiB, 25% of `executor_memory`), in whole MiB (for
+    example "768m" for "2g", "1024m" for "4g").
+    """
+    heap_mib = parse_spark_memory_mib(executor_memory)
+    overhead_mib = max(
+        DEFAULT_EXECUTOR_MEMORY_OVERHEAD_MIN_MIB,
+        math.ceil(heap_mib * DEFAULT_EXECUTOR_MEMORY_OVERHEAD_FACTOR),
+    )
+    return f"{overhead_mib}m"
+
+
+def resolve_executor_memory_overhead(
+    spark_conf: Mapping[str, str],
+    *,
+    executor_memory: str,
+    executor_memory_overhead: str | None = None,
+) -> str | None:
+    """Return the `spark.executor.memoryOverhead` value the session sets.
+
+    `spark_conf` holds the caller's Spark settings. The order, highest first:
+
+    1. `spark.executor.memoryOverhead` in `spark_conf`: the caller value.
+    2. The `executor_memory_overhead` argument.
+    3. A memory overhead factor in `spark_conf`: None. Spark uses the factor.
+    4. Otherwise: `default_executor_memory_overhead()` of the executor memory
+       (`spark.executor.memory` in `spark_conf`, else `executor_memory`).
+    """
+    if "spark.executor.memoryOverhead" in spark_conf:
+        return str(spark_conf["spark.executor.memoryOverhead"])
+    if executor_memory_overhead is not None:
+        return executor_memory_overhead
+    if any(key in spark_conf for key in _MEMORY_OVERHEAD_FACTOR_CONFS):
+        return None
+    return default_executor_memory_overhead(
+        str(spark_conf.get("spark.executor.memory", executor_memory))
+    )
 
 
 def get_kubernetes_host_addr() -> str:
@@ -129,6 +197,7 @@ class OrchesteraSparkSession:
         executor_instances: int,
         executor_cores: int,
         executor_memory: str,
+        executor_memory_overhead: str | None = None,
         spark_jars_packages: str | None = None,
         additional_spark_conf: Mapping[str, str] | None = None,
         executor_image: str | None = None,
@@ -143,6 +212,7 @@ class OrchesteraSparkSession:
         self.executor_instances = executor_instances
         self.executor_cores = executor_cores
         self.executor_memory = executor_memory
+        self.executor_memory_overhead = executor_memory_overhead
         self.spark_jars_packages = spark_jars_packages
         self.additional_spark_conf = dict(additional_spark_conf or {})
         self.executor_image = executor_image or os.environ.get(
@@ -228,6 +298,15 @@ class OrchesteraSparkSession:
                 }
             )
         spark_conf.update(self.additional_spark_conf)
+        # After caller conf, so the quota check below includes the overhead.
+        # The pod memory limit is heap + overhead.
+        memory_overhead = resolve_executor_memory_overhead(
+            self.additional_spark_conf,
+            executor_memory=self.executor_memory,
+            executor_memory_overhead=self.executor_memory_overhead,
+        )
+        if memory_overhead is not None:
+            spark_conf["spark.executor.memoryOverhead"] = memory_overhead
         spark_conf["spark.redaction.regex"] = REDACTION_REGEX
         spark_conf[EXECUTOR_DO_NOT_DISRUPT_CONF] = "true"
         for key, value in spark_conf.items():
