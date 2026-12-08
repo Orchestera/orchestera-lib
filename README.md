@@ -46,6 +46,13 @@ executors, with tenant-safe placement defaults and optional overrides:
 - `ORCH_SPARK_EVENT_LOG_DIR` is optional. Event logging is disabled unless a
   directory is explicitly supplied.
 
+A notebook process runs one Spark session at a time. If a session is already
+running when a new `OrchesteraSparkSession` starts (for example, a marimo cell
+that creates the session runs again), the old session is stopped first and a
+warning is logged. Without this, `getOrCreate()` returns the old session with
+its old executor settings. If the old session cannot be stopped, a
+`RuntimeError` asks you to restart the notebook kernel.
+
 The image must already contain matching Spark/PySpark and S3A/JDBC
 requirements. The library does not install packages at runtime or inject image
 pull credentials.

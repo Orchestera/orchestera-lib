@@ -14,7 +14,11 @@ from orchestera.kubernetes.pod_spec_builder import (
     build_driver_pod_spec,
     build_executor_pod_spec,
 )
-from orchestera.spark.session import OrchesteraSparkSession, get_kubernetes_host_addr
+from orchestera.spark.session import (
+    OrchesteraSparkSession,
+    get_kubernetes_host_addr,
+    stop_active_spark,
+)
 
 
 class RecordingBuilder:
@@ -347,6 +351,157 @@ class SparkSessionTests(unittest.TestCase):
         )
         self.assertEqual(session.event_log_dir, "s3a://logs/spark")
         self.assertNotIn("spark.eventLog.enabled", session._default_spark_confs())
+
+
+class StaleSparkContextTests(unittest.TestCase):
+    """A cell that runs again must not reuse the old SparkContext."""
+
+    ENVIRONMENT: ClassVar[dict[str, str]] = {
+        "KUBERNETES_SERVICE_HOST": "kubernetes.default.svc",
+        "KUBERNETES_SERVICE_PORT": "443",
+        "ORCH_SPARK_K8S_NAMESPACE": "tenant-a",
+        "ORCH_SPARK_K8S_CONTAINER_IMAGE": "ghcr.io/orchestera/docker-images/spark@sha256:"
+        + "a" * 64,
+        "SPARK_DRIVER_BIND_ADDRESS": "10.0.0.4",
+    }
+
+    def _enter(self, events, *, active_context=None, existing_session=None):
+        builder = RecordingBuilder()
+        original_get_or_create = builder.getOrCreate
+
+        def get_or_create():
+            events.append("getOrCreate")
+            return original_get_or_create()
+
+        builder.getOrCreate = get_or_create
+        fake_spark_session = SimpleNamespace(
+            builder=builder, _instantiatedSession=existing_session
+        )
+        with (
+            patch.dict(os.environ, self.ENVIRONMENT, clear=True),
+            patch("orchestera.spark.session.SparkSession", fake_spark_session),
+            patch(
+                "orchestera.spark.session.SparkContext",
+                SimpleNamespace(_active_spark_context=active_context),
+            ),
+            patch(
+                "orchestera.spark.session.warn_if_over_quota",
+                lambda *args: events.append("quota"),
+            ),
+        ):
+            session = OrchesteraSparkSession(
+                app_name="new-app",
+                executor_instances=1,
+                executor_cores=1,
+                executor_memory="512m",
+            )
+            try:
+                return session.__enter__()
+            finally:
+                session.__exit__(None, None, None)
+
+    def test_no_running_context_creates_the_session_directly(self):
+        events = []
+        self._enter(events)
+        self.assertEqual(events, ["quota", "getOrCreate"])
+
+    def test_running_session_is_stopped_before_quota_check_and_create(self):
+        events = []
+        old_context = SimpleNamespace(
+            appName="old-app", stop=lambda: events.append("context.stop")
+        )
+        old_session = SimpleNamespace(stop=lambda: events.append("session.stop"))
+        with self.assertLogs("orchestera.spark.session", "WARNING") as logs:
+            self._enter(
+                events, active_context=old_context, existing_session=old_session
+            )
+        # SparkSession.stop() stops the context and clears the cached session.
+        self.assertEqual(events, ["session.stop", "quota", "getOrCreate"])
+        self.assertIn("'old-app'", logs.output[0])
+        self.assertIn("'new-app'", logs.output[0])
+
+    def test_bare_running_context_is_stopped(self):
+        events = []
+        old_context = SimpleNamespace(
+            appName="old-app", stop=lambda: events.append("context.stop")
+        )
+        with self.assertLogs("orchestera.spark.session", "WARNING"):
+            self._enter(events, active_context=old_context)
+        self.assertEqual(events, ["context.stop", "quota", "getOrCreate"])
+
+    def test_failed_stop_asks_for_a_kernel_restart_and_creates_nothing(self):
+        events = []
+
+        def broken_stop():
+            raise ConnectionError("Py4J gateway is gone")
+
+        old_context = SimpleNamespace(appName="old-app", stop=broken_stop)
+        with (
+            self.assertLogs("orchestera.spark.session", "WARNING"),
+            self.assertRaisesRegex(RuntimeError, "Restart the notebook kernel"),
+        ):
+            self._enter(events, active_context=old_context)
+        self.assertEqual(events, [])
+
+    def test_unreadable_app_name_still_stops_the_context(self):
+        events = []
+
+        class BrokenContext:
+            @property
+            def appName(self):
+                raise ConnectionError("Py4J gateway is gone")
+
+            def stop(self):
+                events.append("context.stop")
+
+        with (
+            patch(
+                "orchestera.spark.session.SparkContext",
+                SimpleNamespace(_active_spark_context=BrokenContext()),
+            ),
+            patch(
+                "orchestera.spark.session.SparkSession",
+                SimpleNamespace(_instantiatedSession=None),
+            ),
+            self.assertLogs("orchestera.spark.session", "WARNING") as logs,
+        ):
+            stop_active_spark("new-app")
+        self.assertEqual(events, ["context.stop"])
+        self.assertIn("'unknown'", logs.output[0])
+
+
+class SessionExitTests(unittest.TestCase):
+    def _exit(self, *, own_context, active_context):
+        events = []
+        session = OrchesteraSparkSession(
+            app_name="old-app",
+            executor_instances=1,
+            executor_cores=1,
+            executor_memory="512m",
+        )
+        session.spark = SimpleNamespace(
+            _sc=own_context, stop=lambda: events.append("stop")
+        )
+        with patch(
+            "orchestera.spark.session.SparkContext",
+            SimpleNamespace(_active_spark_context=active_context),
+        ):
+            session.__exit__(None, None, None)
+        self.assertIsNone(session.spark)
+        return events
+
+    def test_exit_stops_its_own_active_context(self):
+        context = object()
+        self.assertEqual(
+            self._exit(own_context=context, active_context=context), ["stop"]
+        )
+
+    def test_exit_leaves_a_newer_session_running(self):
+        # A newer session stopped this one and now owns the active context.
+        self.assertEqual(self._exit(own_context=object(), active_context=object()), [])
+
+    def test_exit_skips_a_context_that_is_already_stopped(self):
+        self.assertEqual(self._exit(own_context=object(), active_context=None), [])
 
 
 class SparkSessionConnectionsTests(unittest.TestCase):
