@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from pyspark import SparkContext
 from pyspark.sql import SparkSession
 
 from orchestera.connections import spark_conf_from_file
@@ -77,6 +78,45 @@ def _json_list_from_env(name: str) -> list[dict[str, Any]] | None:
     ):
         raise ValueError(f"{name} must be a JSON list of objects")
     return decoded
+
+
+def stop_active_spark(new_app_name: str) -> None:
+    """Stop a SparkContext that an earlier session left running in this process.
+
+    A process has one SparkContext. If one is running, `getOrCreate()` returns
+    it with its old executor settings and only tries to apply the new SQL
+    settings (`applyModifiableSettings`), which can hang and break Py4J. This
+    happens when a marimo or Jupyter cell that creates a session runs again
+    before the old session stops. Stop the old context first, so that the new
+    session gets the settings it asks for.
+    """
+    active_context = SparkContext._active_spark_context
+    if active_context is None:
+        return
+    try:
+        old_app_name = active_context.appName
+    except Exception:  # noqa: BLE001 -- the name is only for the log line
+        old_app_name = "unknown"
+    logger.warning(
+        "Stopping the running Spark session %r before creating %r. A notebook "
+        "runs one Spark session at a time, and the old one keeps its executor "
+        "settings.",
+        old_app_name,
+        new_app_name,
+    )
+    # SparkSession.stop() also clears the cached session that getOrCreate()
+    # would otherwise return. A bare SparkContext has no session to clear.
+    existing_session = getattr(SparkSession, "_instantiatedSession", None)
+    try:
+        if existing_session is not None:
+            existing_session.stop()
+        else:
+            active_context.stop()
+    except Exception as exc:
+        raise RuntimeError(
+            f"Could not stop the running Spark session {old_app_name!r}: {exc}. "
+            "Restart the notebook kernel, then create the session again."
+        ) from exc
 
 
 class OrchesteraSparkSession:
@@ -195,6 +235,11 @@ class OrchesteraSparkSession:
         if self.spark_jars_packages:
             builder = builder.config("spark.jars.packages", self.spark_jars_packages)
 
+        # After all settings are valid, so a bad argument does not stop a
+        # working session. Before the quota check, so the old session's
+        # executors do not count as used quota.
+        stop_active_spark(self.app_name)
+
         # Before getOrCreate: once Spark starts, a quota rejection only shows
         # up as a repeated 403 in the executor allocator log.
         warn_if_over_quota(
@@ -213,7 +258,13 @@ class OrchesteraSparkSession:
 
     def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
         if self.spark:
-            self.spark.stop()
+            # A later session may already have stopped this context (see
+            # stop_active_spark). Stopping it again would clear PySpark's
+            # pointer to the newer, still running context, and the next
+            # getOrCreate() would fail.
+            own_context = getattr(self.spark, "_sc", None)
+            if own_context is None or own_context is SparkContext._active_spark_context:
+                self.spark.stop()
             self.spark = None
         if self._executor_pod_template_file:
             Path(self._executor_pod_template_file).unlink(missing_ok=True)
