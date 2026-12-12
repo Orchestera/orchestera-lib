@@ -41,8 +41,33 @@ executors, with tenant-safe placement defaults and optional overrides:
   fails with `failed quota: node-config: must specify limits.cpu for:
   spark-executor`; Fabric8 may misleadingly call it a service-account error.
   `additional_spark_conf` may explicitly override the default limit.
-  Spark derives the executor memory request and limit from executor memory
-  plus overhead.
+- The executor pod memory request and limit are `executor_memory` plus
+  `spark.executor.memoryOverhead`. The overhead holds all off-heap memory:
+  JVM non-heap, Netty shuffle buffers, and one Python worker for each executor
+  core. Spark's own default, max(384 MiB, 10% of executor memory), is too small
+  for PySpark executors. The kernel stops these pods with `OOMKilled` (exit
+  code 137) and no `java.lang.OutOfMemoryError`. The session therefore sets a
+  default overhead of max(768 MiB, 25% of executor memory):
+
+  | `executor_memory` | Default overhead | Pod memory limit |
+  |---|---|---|
+  | `1g` | `768m` | 1792 MiB |
+  | `2g` | `768m` | 2816 MiB |
+  | `4g` | `1024m` | 5120 MiB |
+  | `8g` | `2048m` | 10240 MiB |
+
+  To change the overhead, use one of these settings (highest precedence first):
+
+  1. `spark.executor.memoryOverhead` in `additional_spark_conf`.
+  2. The `executor_memory_overhead` argument, for example `"1g"`.
+  3. `spark.executor.memoryOverheadFactor` (or the older
+     `spark.kubernetes.memoryOverheadFactor`) in `additional_spark_conf`. The
+     session then sets no explicit overhead, and Spark calculates it from the
+     factor.
+
+  The overhead counts against the workspace `node-config` ResourceQuota
+  (`limits.memory`), and the session quota check includes it. To keep the same
+  pod size with more overhead, make `executor_memory` smaller.
 - `ORCH_SPARK_EVENT_LOG_DIR` is optional. Event logging is disabled unless a
   directory is explicitly supplied.
 

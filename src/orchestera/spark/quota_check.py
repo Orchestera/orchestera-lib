@@ -93,10 +93,17 @@ def executor_request(
             spark_conf["spark.executor.memoryOverhead"]
         )
     else:
+        # Spark 3.5 on Kubernetes reads the older
+        # spark.kubernetes.memoryOverheadFactor when the executor factor is
+        # not set.
         factor = Decimal(
             str(
                 spark_conf.get(
-                    "spark.executor.memoryOverheadFactor", _DEFAULT_OVERHEAD_FACTOR
+                    "spark.executor.memoryOverheadFactor",
+                    spark_conf.get(
+                        "spark.kubernetes.memoryOverheadFactor",
+                        _DEFAULT_OVERHEAD_FACTOR,
+                    ),
                 )
             )
         )

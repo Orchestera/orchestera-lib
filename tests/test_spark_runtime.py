@@ -3,6 +3,7 @@ import os
 import re
 import tempfile
 import unittest
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -16,7 +17,9 @@ from orchestera.kubernetes.pod_spec_builder import (
 )
 from orchestera.spark.session import (
     OrchesteraSparkSession,
+    default_executor_memory_overhead,
     get_kubernetes_host_addr,
+    resolve_executor_memory_overhead,
     stop_active_spark,
 )
 
@@ -351,6 +354,144 @@ class SparkSessionTests(unittest.TestCase):
         )
         self.assertEqual(session.event_log_dir, "s3a://logs/spark")
         self.assertNotIn("spark.eventLog.enabled", session._default_spark_confs())
+
+
+class ExecutorMemoryOverheadTests(unittest.TestCase):
+    """The session sets a larger default executor memory overhead."""
+
+    ENVIRONMENT: ClassVar[dict[str, str]] = {
+        "KUBERNETES_SERVICE_HOST": "kubernetes.default.svc",
+        "KUBERNETES_SERVICE_PORT": "443",
+        "ORCH_SPARK_K8S_NAMESPACE": "tenant-a",
+        "ORCH_SPARK_K8S_CONTAINER_IMAGE": "ghcr.io/orchestera/docker-images/spark@sha256:"
+        + "a" * 64,
+        "SPARK_DRIVER_BIND_ADDRESS": "10.0.0.4",
+    }
+
+    def _enter(self, **kwargs):
+        """Create a session and return its Spark conf and quota request."""
+        builder = RecordingBuilder()
+        quota_requests = []
+        with (
+            patch.dict(os.environ, self.ENVIRONMENT, clear=True),
+            patch(
+                "orchestera.spark.session.SparkSession",
+                SimpleNamespace(builder=builder, _instantiatedSession=None),
+            ),
+            patch(
+                "orchestera.spark.session.SparkContext",
+                SimpleNamespace(_active_spark_context=None),
+            ),
+            patch(
+                "orchestera.spark.session.warn_if_over_quota",
+                lambda namespace, request: quota_requests.append(request),
+            ),
+        ):
+            arguments = {
+                "app_name": "smoke",
+                "executor_instances": 3,
+                "executor_cores": 2,
+                "executor_memory": "2g",
+            }
+            arguments.update(kwargs)
+            session = OrchesteraSparkSession(**arguments)
+            try:
+                session.__enter__()
+            finally:
+                session.__exit__(None, None, None)
+        (request,) = quota_requests
+        return builder.configurations, request
+
+    def test_default_overhead_is_768m_or_a_quarter_of_the_heap(self):
+        for heap, overhead in (
+            ("512m", "768m"),
+            ("2g", "768m"),
+            ("3g", "768m"),
+            ("3073m", "769m"),
+            ("4g", "1024m"),
+            ("8g", "2048m"),
+        ):
+            with self.subTest(heap=heap):
+                self.assertEqual(default_executor_memory_overhead(heap), overhead)
+
+    def test_no_overhead_settings_apply_the_default(self):
+        conf, request = self._enter()
+        self.assertEqual(conf["spark.executor.memory"], "2g")
+        self.assertEqual(conf["spark.executor.memoryOverhead"], "768m")
+        # The quota check counts the pod limit: heap + overhead.
+        self.assertEqual(request.memory_mib, Decimal(2048 + 768))
+        self.assertEqual(request.total("limits.memory"), Decimal(3 * 2816 * 1024**2))
+
+    def test_default_follows_executor_memory_from_additional_spark_conf(self):
+        conf, request = self._enter(
+            additional_spark_conf={"spark.executor.memory": "8g"}
+        )
+        self.assertEqual(conf["spark.executor.memoryOverhead"], "2048m")
+        self.assertEqual(request.memory_mib, Decimal(8192 + 2048))
+
+    def test_caller_memory_overhead_is_used_exactly(self):
+        conf, request = self._enter(
+            executor_memory="1536m",
+            additional_spark_conf={"spark.executor.memoryOverhead": "1g"},
+        )
+        self.assertEqual(conf["spark.executor.memoryOverhead"], "1g")
+        self.assertEqual(request.memory_mib, Decimal(1536 + 1024))
+
+    def test_caller_memory_overhead_conf_wins_over_the_argument(self):
+        conf, _ = self._enter(
+            executor_memory_overhead="1g",
+            additional_spark_conf={"spark.executor.memoryOverhead": "512m"},
+        )
+        self.assertEqual(conf["spark.executor.memoryOverhead"], "512m")
+
+    def test_memory_overhead_argument_replaces_the_default(self):
+        conf, request = self._enter(executor_memory_overhead="1200m")
+        self.assertEqual(conf["spark.executor.memoryOverhead"], "1200m")
+        self.assertEqual(request.memory_mib, Decimal(2048 + 1200))
+
+    def test_caller_overhead_factor_disables_the_default(self):
+        for key in (
+            "spark.executor.memoryOverheadFactor",
+            "spark.kubernetes.memoryOverheadFactor",
+        ):
+            with self.subTest(key=key):
+                conf, request = self._enter(
+                    executor_memory="4g", additional_spark_conf={key: "0.5"}
+                )
+                self.assertNotIn("spark.executor.memoryOverhead", conf)
+                self.assertEqual(conf[key], "0.5")
+                # Spark uses max(384 MiB, factor x heap).
+                self.assertEqual(request.memory_mib, Decimal(4096 + 2048))
+
+    def test_resolve_order(self):
+        self.assertEqual(
+            resolve_executor_memory_overhead(
+                {
+                    "spark.executor.memoryOverhead": "2g",
+                    "spark.executor.memoryOverheadFactor": "0.5",
+                },
+                executor_memory="1g",
+                executor_memory_overhead="1g",
+            ),
+            "2g",
+        )
+        self.assertEqual(
+            resolve_executor_memory_overhead(
+                {"spark.executor.memoryOverheadFactor": "0.5"},
+                executor_memory="1g",
+                executor_memory_overhead="1g",
+            ),
+            "1g",
+        )
+        self.assertIsNone(
+            resolve_executor_memory_overhead(
+                {"spark.executor.memoryOverheadFactor": "0.5"},
+                executor_memory="1g",
+            )
+        )
+        self.assertEqual(
+            resolve_executor_memory_overhead({}, executor_memory="1g"), "768m"
+        )
 
 
 class StaleSparkContextTests(unittest.TestCase):

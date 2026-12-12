@@ -62,6 +62,29 @@ class ExecutorRequestTests(unittest.TestCase):
         self.assertEqual(request.total("limits.cpu"), Decimal(6))
         self.assertEqual(request.memory_mib, Decimal(4096))
 
+    def test_legacy_kubernetes_overhead_factor_is_used(self):
+        # Spark 3.5 reads spark.kubernetes.memoryOverheadFactor when
+        # spark.executor.memoryOverheadFactor is not set.
+        request = executor_request(
+            executor_instances=1,
+            executor_cores=1,
+            executor_memory="4g",
+            spark_conf={"spark.kubernetes.memoryOverheadFactor": "0.4"},
+        )
+        self.assertEqual(request.memory_mib, Decimal(4096 + 1638))
+
+    def test_executor_overhead_factor_wins_over_the_legacy_factor(self):
+        request = executor_request(
+            executor_instances=1,
+            executor_cores=1,
+            executor_memory="4g",
+            spark_conf={
+                "spark.executor.memoryOverheadFactor": "0.25",
+                "spark.kubernetes.memoryOverheadFactor": "0.4",
+            },
+        )
+        self.assertEqual(request.memory_mib, Decimal(4096 + 1024))
+
 
 class FindShortfallsTests(unittest.TestCase):
     def test_reported_case_is_over_the_cpu_quota(self):
